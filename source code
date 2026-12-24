@@ -1,0 +1,131 @@
+import sys
+import time
+import numpy as np
+import cv2
+from PIL import Image, ImageDraw, ImageFont
+
+SOURCE = sys.argv[1] if len(sys.argv) > 1 else "video.mp4"
+COLS = 130          # characters in one row (more = sharper)
+CW, CH = 7, 11      # character cell size
+HEIGHT = 720        # largest window height
+MAX_WIDTH = 1280    # largest window width
+CLARITY = 0.45      # faint video behind the text (0 = only text)
+
+# groups from thin to heavy: a cell only swaps within nearby weight
+GROUPS = [" ", ".'`,", ":;-~", "=+!i", "*?17", "xsvc", "oaez", "#%&8", "@MWB"]
+
+
+def font(size):
+    for name in ("consolab.ttf", "DejaVuSansMono-Bold.ttf",
+                 "/System/Library/Fonts/Menlo.ttc", "cour.ttf"):
+        try:
+            return ImageFont.truetype(name, size)
+        except OSError:
+            pass
+    return ImageFont.load_default()
+
+
+def glyph_table():
+    f = font(CH + 1)
+    table = np.zeros((len(GROUPS), 4, CH, CW), np.float32)
+    for g, chars in enumerate(GROUPS):
+        for v in range(4):
+            cell = Image.new("L", (CW, CH), 0)
+            ImageDraw.Draw(cell).text((CW / 2, CH / 2), chars[v % len(chars)],
+                                      font=f, fill=255, anchor="mm")
+            table[g, v] = np.asarray(cell) / 255.0
+    return table
+
+
+def focus_mask(h, w):
+    """Darken the corners so the middle stands out."""
+    y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+    dist = np.hypot((x / w - 0.5) / 0.62, (y / h - 0.52) / 0.62)
+    return np.clip(1.6 - dist, 0.25, 1.0)
+
+
+def prepare(frame, size, clahe, focus):
+    """Turn one video frame into a sharp black and white float image."""
+    gray = cv2.cvtColor(cv2.resize(frame, size, interpolation=cv2.INTER_AREA),
+                        cv2.COLOR_BGR2GRAY)
+    gray = clahe.apply(gray)
+    gray = cv2.addWeighted(gray, 1.6, cv2.GaussianBlur(gray, (0, 0), 4), -0.6, 0)
+    return gray.astype(np.float32) / 255.0 * focus
+
+
+def main():
+    webcam = SOURCE.isdigit()
+    cap = cv2.VideoCapture(int(SOURCE) if webcam else SOURCE)
+    ok, frame = cap.read()
+    if not ok:
+        sys.exit(f"Could not open video: {SOURCE}")
+
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    if not 1 <= fps <= 120:
+        fps = 30
+
+    rows = max(1, round(COLS * frame.shape[0] / frame.shape[1] * CW / CH))
+    w, h = COLS * CW, rows * CH
+    table = glyph_table()
+    clahe = cv2.createCLAHE(1.8, (8, 8))
+    focus = focus_mask(h, w)
+
+    rng = np.random.default_rng()
+    pick = rng.integers(0, 4, (rows, COLS))      # fixed, so characters don't flicker
+
+    title = "ASCII Video"
+    scale = min(HEIGHT / h, MAX_WIDTH / w)
+    size = (round(w * scale), round(h * scale))
+    paused = False
+
+    while True:
+        started = time.perf_counter()
+        if not paused:
+            if frame is None:
+                ok, frame = cap.read()
+                if not ok:
+                    if webcam:
+                        break
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)   # loop the file
+                    ok, frame = cap.read()
+                    if not ok:
+                        break
+            if webcam:
+                frame = cv2.flip(frame, 1)                # mirror, like a selfie
+
+            photo = prepare(frame, (w, h), clahe, focus)
+            frame = None
+            small = cv2.resize(photo, (COLS, rows), interpolation=cv2.INTER_AREA)
+            level = np.clip(np.round(small ** 0.8 * (len(GROUPS) - 1)),
+                            0, len(GROUPS) - 1).astype(int)
+
+            mask = table[level, pick].transpose(0, 2, 1, 3).reshape(h, w)
+
+            img = np.clip(photo * 1.2, 0, 1) * (CLARITY + (1.35 - CLARITY) * mask)
+
+            shown = cv2.resize(np.clip(img, 0, 1), size, interpolation=cv2.INTER_AREA)
+            cv2.imshow(title, (shown * 255).astype(np.uint8))
+
+        # keep the video at its real speed, skipping frames on a slow computer
+        spent = time.perf_counter() - started
+        if not paused and not webcam:
+            for _ in range(int(spent * fps)):
+                if not cap.grab():
+                    break
+        wait = max(1, int((1 / fps - spent) * 1000))
+
+        key = cv2.waitKey(wait) & 0xFF
+        if key in (27, ord("q")) or cv2.getWindowProperty(title, cv2.WND_PROP_VISIBLE) < 1:
+            break
+        if key == ord(" "):
+            paused = not paused
+        elif key == ord("r") and not webcam:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            frame, paused = None, False
+
+    cap.release()
+    cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    main()
